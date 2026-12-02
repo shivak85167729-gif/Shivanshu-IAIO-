@@ -265,7 +265,7 @@ export default function App() {
       const requestTimeoutId = window.setTimeout(() => {
         timedOut = true;
         controller.abort();
-      }, 30000);
+      }, 40000);
 
       const appendChunk = (chunkText: string) => {
         updateSessionById(sessionId, (s) => ({

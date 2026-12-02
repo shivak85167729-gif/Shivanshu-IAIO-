@@ -119,7 +119,7 @@ function formatApiError(err: unknown): { status: number; message: string } {
     return {
       status: 429,
       message:
-        'Rate limit or quota reached on the AI service. Please wait a few seconds and tap Retry.',
+        'Free-tier API quota reached for now. Upgrading to a billing-enabled API key in Settings > Secrets increases your quota, or please wait a moment and tap Retry.',
     };
   }
 
@@ -132,7 +132,7 @@ function formatApiError(err: unknown): { status: number; message: string } {
     return {
       status: 503,
       message:
-        'The AI service is momentarily busy or timed out. Please tap Retry to try again.',
+        'The AI service is momentarily busy due to high demand. Please tap Retry in a moment.',
     };
   }
 
@@ -254,15 +254,13 @@ async function startServer() {
     try {
       const attempts: Array<{
         model: string;
-        thinkingLevel: ThinkingLevel;
-        firstChunkBudgetMs: number;
+        thinkingLevel?: ThinkingLevel;
+        budgetMs: number;
+        stream: boolean;
       }> = [
-        { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, firstChunkBudgetMs: 3000 },
-        {
-          model: FAST_FALLBACK_MODEL,
-          thinkingLevel: ThinkingLevel.MINIMAL,
-          firstChunkBudgetMs: 15000,
-        },
+        { model: PRIMARY_MODEL, thinkingLevel: ThinkingLevel.LOW, budgetMs: 18000, stream: true },
+        { model: FAST_FALLBACK_MODEL, budgetMs: 12000, stream: false },
+        { model: FAST_FALLBACK_MODEL, budgetMs: 12000, stream: false },
       ];
 
       let emittedAnyText = false;
@@ -271,41 +269,64 @@ async function startServer() {
       for (let i = 0; i < attempts.length; i++) {
         if (clientClosed) break;
         const candidate = attempts[i];
-        const firstChunkDeadline = Date.now() + candidate.firstChunkBudgetMs;
+        const firstChunkDeadline = Date.now() + candidate.budgetMs;
 
         try {
-          const openBudget = Math.max(500, firstChunkDeadline - Date.now());
-          const streamResult = await withTimeout(
-            ai.models.generateContentStream({
-              model: candidate.model,
-              contents,
-              config: {
-                systemInstruction,
-                thinkingConfig: {
-                  thinkingLevel: candidate.thinkingLevel,
+          if (!candidate.stream) {
+            const resp = await withTimeout(
+              ai.models.generateContent({
+                model: candidate.model,
+                contents,
+                config: {
+                  systemInstruction,
                 },
-              },
-            }),
-            openBudget,
-            candidate.model
-          );
-
-          const iterator = streamResult[Symbol.asyncIterator]();
-          while (!clientClosed) {
-            const stepBudget = emittedAnyText
-              ? 15000
-              : Math.max(500, firstChunkDeadline - Date.now());
-            const nextStep = await withTimeout(
-              iterator.next(),
-              stepBudget,
-              `${candidate.model}-chunk`
+              }),
+              candidate.budgetMs,
+              candidate.model
             );
-            if (nextStep.done) break;
-
-            const chunkText = nextStep.value?.text;
-            if (typeof chunkText === 'string' && chunkText.length > 0) {
+            const fullText = resp.text;
+            if (typeof fullText === 'string' && fullText.length > 0) {
               emittedAnyText = true;
-              sendEvent({ type: 'chunk', text: chunkText });
+              sendEvent({ type: 'chunk', text: fullText });
+            }
+          } else {
+            const openBudget = Math.max(500, firstChunkDeadline - Date.now());
+            const streamResult = await withTimeout(
+              ai.models.generateContentStream({
+                model: candidate.model,
+                contents,
+                config: candidate.thinkingLevel
+                  ? {
+                      systemInstruction,
+                      thinkingConfig: {
+                        thinkingLevel: candidate.thinkingLevel,
+                      },
+                    }
+                  : {
+                      systemInstruction,
+                    },
+              }),
+              openBudget,
+              candidate.model
+            );
+
+            const iterator = streamResult[Symbol.asyncIterator]();
+            while (!clientClosed) {
+              const stepBudget = emittedAnyText
+                ? 15000
+                : Math.max(500, firstChunkDeadline - Date.now());
+              const nextStep = await withTimeout(
+                iterator.next(),
+                stepBudget,
+                `${candidate.model}-chunk`
+              );
+              if (nextStep.done) break;
+
+              const chunkText = nextStep.value?.text;
+              if (typeof chunkText === 'string' && chunkText.length > 0) {
+                emittedAnyText = true;
+                sendEvent({ type: 'chunk', text: chunkText });
+              }
             }
           }
 
@@ -313,7 +334,9 @@ async function startServer() {
             break;
           }
         } catch (err) {
-          lastError = err;
+          if (!lastError || !String(lastError).includes('429')) {
+            lastError = err;
+          }
           if (emittedAnyText || clientClosed) {
             break;
           }
@@ -330,14 +353,19 @@ async function startServer() {
           if (!isFallbackWorthy || i === attempts.length - 1) {
             break;
           }
+          await new Promise((resolve) => setTimeout(resolve, 600));
         }
       }
 
       if (!clientClosed) {
         if (!emittedAnyText) {
           if (lastError) {
-            console.error('[IAIO /api/chat error]', lastError);
             const formatted = formatApiError(lastError);
+            if (formatted.status >= 500 && formatted.status !== 503) {
+              console.error('[IAIO /api/chat error]', lastError);
+            } else {
+              console.warn('[IAIO /api/chat upstream notice]', formatted.message);
+            }
             sendEvent({ type: 'error', message: formatted.message });
           } else {
             sendEvent({
