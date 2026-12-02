@@ -1,0 +1,6 @@
+{
+  "name": "IAIO AI",
+  "description": "IAIO AI by Indian AI Organisation (Created by SHIVANSHU) — Intelligent bilingual Hindi and English AI assistant for Class 1 to 12 (UP Board), Mathematics, Science, Humanities, and General Knowledge.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
